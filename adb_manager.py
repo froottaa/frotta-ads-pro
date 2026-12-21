@@ -18,8 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QImage
+from PySide6.QtCore import QRect, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtSvg import QSvgRenderer
 
 logging.getLogger("pyaxmlparser").setLevel(logging.CRITICAL)
 
@@ -171,89 +172,412 @@ def remote_sizes(serial: str, paths: List[str]) -> Dict[str, int]:
 
 
 # ----------------------------------------------------------------------------
-# كاش الأسماء والأيقونات
+# كاش الأسماء والأيقونات + استخراج الأيقونات (PNG / WebP / Adaptive / Vector)
 # ----------------------------------------------------------------------------
+CACHE_VERSION = 3
+RASTER = (".png", ".webp", ".jpg", ".jpeg")
+ANS = "{http://schemas.android.com/apk/res/android}"
+_render_lock = threading.Lock()
+
+
+def log_error(msg: str) -> None:
+    try:
+        f = data_dir() / "errors.log"
+        if f.exists() and f.stat().st_size > 200_000:
+            f.unlink()
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write(msg + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def parser_status() -> str:
+    """نص الخطأ إن تعذّر استيراد pyaxmlparser، وإلا نص فارغ."""
+    try:
+        from pyaxmlparser import APK  # noqa: F401
+        return ""
+    except Exception as e:  # noqa: BLE001
+        log_error(f"pyaxmlparser import failed: {type(e).__name__}: {e}")
+        return f"{type(e).__name__}: {e}"
+
+
 class AppCache:
     def __init__(self) -> None:
         self.dir = data_dir()
         self.icons = self.dir / "icons"
         self.file = self.dir / "cache.json"
         self.lock = threading.Lock()
-        self.meta: Dict[str, Dict[str, str]] = {}
+        self.meta: Dict[str, Dict] = {}
         try:
-            self.meta = json.loads(self.file.read_text(encoding="utf-8"))
+            raw = json.loads(self.file.read_text(encoding="utf-8"))
+            if raw.get("v") == CACHE_VERSION:
+                self.meta = raw.get("apps", {})
         except Exception:  # noqa: BLE001
             self.meta = {}
 
-    def get(self, pkg: str, path: str) -> Optional[Dict[str, str]]:
+    def get(self, pkg: str, path: str) -> Optional[Dict]:
         with self.lock:
             e = self.meta.get(pkg)
         if not e or e.get("path") != path:
             return None
-        if e.get("icon") and not (self.icons / e["icon"]).exists():
-            return None
-        return e
+        if e.get("icon"):
+            return e if (self.icons / e["icon"]).exists() else None
+        if e.get("final") or e.get("tries", 0) >= 2:
+            return e
+        return None  # أعد المحاولة لاحقاً
 
-    def icon_path(self, entry: Optional[Dict[str, str]]) -> str:
+    def icon_path(self, entry: Optional[Dict]) -> str:
         if entry and entry.get("icon"):
             p = self.icons / entry["icon"]
             if p.exists():
                 return str(p)
         return ""
 
-    def put(self, pkg: str, path: str, label: str, icon: str) -> None:
+    def put(self, pkg: str, path: str, label: str, icon: str, final: bool = False) -> None:
         with self.lock:
-            self.meta[pkg] = {"path": path, "label": label, "icon": icon}
+            old = self.meta.get(pkg)
+            tries = (old.get("tries", 0) + 1) if old and old.get("path") == path else 1
+            self.meta[pkg] = {"path": path, "label": label, "icon": icon,
+                              "tries": tries, "final": final}
 
     def save(self) -> None:
         with self.lock:
             try:
-                self.file.write_text(json.dumps(self.meta, ensure_ascii=False), encoding="utf-8")
+                self.file.write_text(json.dumps({"v": CACHE_VERSION, "apps": self.meta},
+                                                ensure_ascii=False), encoding="utf-8")
             except Exception:  # noqa: BLE001
                 pass
 
-    def save_icon(self, pkg: str, data: Optional[bytes]) -> str:
-        if not data:
-            return ""
-        img = QImage.fromData(data)
-        if img.isNull():
+    def save_icon(self, pkg: str, img: Optional[QImage]) -> str:
+        if img is None or img.isNull():
             return ""
         img = img.scaled(96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         name = hashlib.md5(pkg.encode()).hexdigest() + ".png"
         return name if img.save(str(self.icons / name), "PNG") else ""
 
 
-def _fallback_icon(apk_path: str) -> Optional[bytes]:
+def _local(tag) -> str:
+    return tag.split("}")[-1] if isinstance(tag, str) else ""
+
+
+def _num(v, default: float = 0.0) -> float:
+    if v is None:
+        return default
+    m = re.search(r"-?\d+(?:\.\d+)?(?:[eE]-?\d+)?", str(v))
+    return float(m.group()) if m else default
+
+
+def _new_image(size: int) -> QImage:
+    img = QImage(size, size, QImage.Format_ARGB32_Premultiplied)
+    img.fill(Qt.transparent)
+    return img
+
+
+def _axml_root(apk, path: str):
+    data = apk.get_file(path)
     try:
+        from pyaxmlparser.axmlprinter import AXMLPrinter
+    except ImportError:
+        from pyaxmlparser.core import AXMLPrinter  # type: ignore
+    p = AXMLPrinter(data)
+    if hasattr(p, "get_xml_obj"):
+        return p.get_xml_obj()
+    from lxml import etree
+    return etree.fromstring(p.get_buff())
+
+
+class _IconRenderer:
+    """يحوّل أيقونات XML (adaptive / vector / layer-list ...) إلى صورة."""
+
+    def __init__(self, apk) -> None:
+        self.apk = apk
+        try:
+            self.arsc = apk.get_android_resources()
+        except Exception:  # noqa: BLE001
+            self.arsc = None
+
+    # --- الموارد ---
+    def best(self, ref: str) -> str:
+        if not self.arsc or not ref.startswith("@") or ref.startswith("@android"):
+            return ""
+        s = ref[1:].lower().replace("ref/", "").replace("0x", "")
+        try:
+            rid = int(s, 16)
+            cands = self.arsc.get_resolved_res_configs(rid)
+        except Exception:  # noqa: BLE001
+            return ""
+        best, score = "", -2
+        for cfg, val in cands:
+            try:
+                d = cfg.get_density()
+            except Exception:  # noqa: BLE001
+                d = 0
+            sc = d if d <= 640 else -1
+            if sc > score:
+                best, score = str(val), sc
+        return best
+
+    def color(self, v: Optional[str], depth: int = 0):
+        if not v or depth > 3:
+            return None
+        if v.startswith("@"):
+            return self.color(self.best(v), depth + 1)
+        if not v.startswith("#"):
+            return None
+        s = v[1:]
+        try:
+            if len(s) == 8:
+                return "#" + s[2:], int(s[:2], 16) / 255
+            if len(s) == 6:
+                return "#" + s, 1.0
+            if len(s) == 4:
+                return "#" + "".join(c * 2 for c in s[1:]), int(s[0] * 2, 16) / 255
+            if len(s) == 3:
+                return "#" + "".join(c * 2 for c in s), 1.0
+        except ValueError:
+            pass
+        return None
+
+    # --- الرسم ---
+    def render(self, src, size: int, depth: int = 0) -> Optional[QImage]:
+        if not src or depth > 5:
+            return None
+        src = str(src)
+        if src.startswith("@"):
+            return self.render(self.best(src), size, depth + 1)
+        if src.startswith("#"):
+            c = self.color(src)
+            if not c:
+                return None
+            col = QColor(c[0])
+            col.setAlphaF(c[1])
+            img = _new_image(size)
+            img.fill(col)
+            return img
+        low = src.lower()
+        try:
+            if low.endswith(RASTER):
+                im = QImage.fromData(self.apk.get_file(src))
+                if im.isNull():
+                    return None
+                out = _new_image(size)
+                p = QPainter(out)
+                p.setRenderHint(QPainter.SmoothPixmapTransform)
+                p.drawImage(QRect(0, 0, size, size), im)
+                p.end()
+                return out
+            if low.endswith(".xml"):
+                return self.element(_axml_root(self.apk, src), size, depth)
+        except Exception as e:  # noqa: BLE001
+            log_error(f"render {src}: {type(e).__name__}: {e}")
+        return None
+
+    def _first_child(self, node):
+        for ch in node:
+            if isinstance(ch.tag, str):
+                return ch
+        return None
+
+    def element(self, root, size: int, depth: int = 0) -> Optional[QImage]:
+        t = _local(root.tag)
+        if t == "vector":
+            return self.vector(root, size)
+        if t == "adaptive-icon":
+            return self.adaptive(root, size, depth)
+        if t in ("inset", "clip", "scale", "rotate"):
+            d = root.get(ANS + "drawable")
+            if d:
+                return self.render(d, size, depth + 1)
+            ch = self._first_child(root)
+            return self.element(ch, size, depth + 1) if ch is not None else None
+        if t == "bitmap":
+            return self.render(root.get(ANS + "src"), size, depth + 1)
+        if t == "layer-list":
+            out = _new_image(size)
+            p = QPainter(out)
+            for it in root:
+                d = it.get(ANS + "drawable")
+                if d:
+                    im = self.render(d, size, depth + 1)
+                else:
+                    ch = self._first_child(it)
+                    im = self.element(ch, size, depth + 1) if ch is not None else None
+                if im is not None:
+                    p.drawImage(0, 0, im)
+            p.end()
+            return out
+        if t == "shape":
+            for ch in root:
+                if _local(ch.tag) == "solid":
+                    return self.render(ch.get(ANS + "color"), size, depth + 1)
+        return None
+
+    def adaptive(self, root, size: int, depth: int) -> Optional[QImage]:
+        L = 216  # 108dp * 2
+        layers: Dict[str, Optional[QImage]] = {}
+        for ch in root:
+            t = _local(ch.tag)
+            if t not in ("background", "foreground"):
+                continue
+            d = ch.get(ANS + "drawable")
+            if d:
+                layers[t] = self.render(d, L, depth + 1)
+            else:
+                inner = self._first_child(ch)
+                layers[t] = self.element(inner, L, depth + 1) if inner is not None else None
+        if not layers.get("background") and not layers.get("foreground"):
+            return None
+        canvas = _new_image(L)
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        for k in ("background", "foreground"):
+            if layers.get(k) is not None:
+                p.drawImage(0, 0, layers[k])
+        p.end()
+        crop = canvas.copy(36, 36, 144, 144)  # المنطقة المرئية 72dp من 108dp
+        return crop.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+    # --- Vector -> SVG ---
+    def _paint(self, node, attr: str):
+        v = node.get(ANS + attr)
+        if v is None:
+            for sub in node:
+                if _local(sub.tag) == "attr" and str(sub.get("name", "")).endswith(attr):
+                    g = self._first_child(sub)
+                    if g is None:
+                        continue
+                    cols = [it.get(ANS + "color") for it in g if _local(it.tag) == "item"]
+                    cols += [g.get(ANS + "startColor"), g.get(ANS + "endColor")]
+                    v = next((c for c in cols if c), None)
+                    break
+        return self.color(v) if v else None
+
+    def _walk(self, node, parts: List[str]) -> None:
+        for ch in node:
+            t = _local(ch.tag)
+            if t == "group":
+                tx, ty = _num(ch.get(ANS + "translateX")), _num(ch.get(ANS + "translateY"))
+                px, py = _num(ch.get(ANS + "pivotX")), _num(ch.get(ANS + "pivotY"))
+                rot = _num(ch.get(ANS + "rotation"))
+                sx, sy = _num(ch.get(ANS + "scaleX"), 1.0), _num(ch.get(ANS + "scaleY"), 1.0)
+                parts.append(f'<g transform="translate({tx} {ty}) translate({px} {py}) '
+                             f'rotate({rot}) scale({sx} {sy}) translate({-px} {-py})">')
+                self._walk(ch, parts)
+                parts.append("</g>")
+            elif t == "path":
+                d = ch.get(ANS + "pathData")
+                if not d:
+                    continue
+                attrs = [f'd="{d.replace(chr(34), "")}"']
+                fill = self._paint(ch, "fillColor")
+                if fill:
+                    op = fill[1] * _num(ch.get(ANS + "fillAlpha"), 1.0)
+                    attrs.append(f'fill="{fill[0]}" fill-opacity="{op:.3f}"')
+                else:
+                    attrs.append('fill="none"')
+                ft = str(ch.get(ANS + "fillType", "")).lower()
+                if ft in ("1", "evenodd"):
+                    attrs.append('fill-rule="evenodd"')
+                stroke = self._paint(ch, "strokeColor")
+                if stroke:
+                    sop = stroke[1] * _num(ch.get(ANS + "strokeAlpha"), 1.0)
+                    attrs.append(f'stroke="{stroke[0]}" stroke-opacity="{sop:.3f}" '
+                                 f'stroke-width="{_num(ch.get(ANS + "strokeWidth"), 0)}"')
+                    cap = str(ch.get(ANS + "strokeLineCap", "")).lower()
+                    cap = {"0": "butt", "1": "round", "2": "square"}.get(cap, cap)
+                    join = str(ch.get(ANS + "strokeLineJoin", "")).lower()
+                    join = {"0": "miter", "1": "round", "2": "bevel"}.get(join, join)
+                    if cap in ("butt", "round", "square"):
+                        attrs.append(f'stroke-linecap="{cap}"')
+                    if join in ("miter", "round", "bevel"):
+                        attrs.append(f'stroke-linejoin="{join}"')
+                parts.append("<path " + " ".join(attrs) + "/>")
+
+    def vector(self, root, size: int) -> Optional[QImage]:
+        vw = _num(root.get(ANS + "viewportWidth"), 24) or 24
+        vh = _num(root.get(ANS + "viewportHeight"), 24) or 24
+        parts: List[str] = []
+        self._walk(root, parts)
+        if not parts:
+            return None
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vw} {vh}" '
+               f'width="{size}" height="{size}">' + "".join(parts) + "</svg>")
+        r = QSvgRenderer(svg.encode("utf-8"))
+        if not r.isValid():
+            return None
+        img = _new_image(size)
+        p = QPainter(img)
+        r.render(p)
+        p.end()
+        return img
+
+
+def _best_zip_icon(apk_path: str) -> Optional[QImage]:
+    """بديل أخير: أفضل صورة PNG/WebP داخل الـ APK بحسب الاسم والحجم."""
+    try:
+        rx = re.compile(r"^res/(?:mipmap|drawable)[^/]*/([^/]+)\.(?:png|webp)$", re.I)
+        best, best_key = None, (-1, -1)
         with zipfile.ZipFile(apk_path) as zf:
-            best, size = None, 0
-            rx = re.compile(r"^res/(mipmap|drawable)[^/]*/(ic_launcher|icon|app_icon|ic_app)[^/]*\.(png|webp)$", re.I)
             for info in zf.infolist():
-                if rx.match(info.filename) and info.file_size > size:
-                    best, size = info.filename, info.file_size
+                m = rx.match(info.filename)
+                if not m:
+                    continue
+                name = m.group(1).lower()
+                if "background" in name or "monochrome" in name:
+                    pr = 0
+                elif name in ("ic_launcher", "app_icon", "icon", "ic_app", "launcher_icon"):
+                    pr = 4
+                elif name.startswith("ic_launcher") and "foreground" not in name:
+                    pr = 3
+                elif "launcher" in name or "logo" in name or "icon" in name:
+                    pr = 2
+                else:
+                    continue
+                key = (pr, info.file_size)
+                if key > best_key:
+                    best, best_key = info.filename, key
             if best:
-                return zf.read(best)
-    except Exception:  # noqa: BLE001
-        pass
+                img = QImage.fromData(zf.read(best))
+                return None if img.isNull() else img
+    except Exception as e:  # noqa: BLE001
+        log_error(f"zip icon {apk_path}: {e}")
     return None
 
 
-def parse_apk(local: str) -> Tuple[str, Optional[bytes]]:
-    label, icon = "", None
+def parse_apk(local: str) -> Tuple[str, Optional[QImage]]:
+    label, img = "", None
     try:
         from pyaxmlparser import APK
         apk = APK(local)
-        label = (apk.get_app_name() or "").strip()
-        ip = apk.get_app_icon()
-        if ip and not ip.lower().endswith(".xml"):
-            icon = apk.get_file(ip)
-    except Exception:  # noqa: BLE001
-        pass
-    if not icon:
-        icon = _fallback_icon(local)
+        try:
+            label = (apk.get_app_name() or "").strip()
+        except Exception:  # noqa: BLE001
+            label = ""
+        raster = None
+        try:
+            raster = apk.get_app_icon(max_dpi=640)
+        except Exception:  # noqa: BLE001
+            pass
+        if raster and raster.lower().endswith(RASTER):
+            im = QImage.fromData(apk.get_file(raster))
+            if not im.isNull():
+                img = im
+        if img is None:
+            try:
+                top = apk.get_app_icon()
+            except Exception:  # noqa: BLE001
+                top = None
+            for cand in (top, raster):
+                if img is None and cand and cand.lower().endswith(".xml"):
+                    with _render_lock:
+                        img = _IconRenderer(apk).render(cand, 96)
+    except Exception as e:  # noqa: BLE001
+        log_error(f"{os.path.basename(local)}: {type(e).__name__}: {e}")
     if label.startswith("@") or label.lower().startswith("resourcetype"):
         label = ""
-    return label, icon
+    if img is None or img.isNull():
+        img = _best_zip_icon(local)
+    return label, img
 
 
 # ----------------------------------------------------------------------------
@@ -607,6 +931,7 @@ class DeviceWatcher(QThread):
 class PackageLoader(QThread):
     packages_ready = Signal(list)
     meta_ready = Signal(str, str, str)
+    progress = Signal(int, int)
     failed = Signal(str)
     finished_all = Signal()
     MAX_SIZE = 90 * 1024 * 1024
@@ -615,16 +940,20 @@ class PackageLoader(QThread):
         super().__init__(parent)
         self.serial, self.kind, self.cache = serial, kind, cache
 
-    def _process(self, app: Dict) -> Tuple[str, str, str, str]:
+    def _process(self, app: Dict) -> Optional[Tuple[str, str, str, str]]:
         pkg, path = app["package"], app["path"]
         fd, tmp = tempfile.mkstemp(suffix=".apk", prefix="frotta_")
         os.close(fd)
         try:
             r = run_adb(["pull", path, tmp], self.serial, timeout=240)
-            if r.code != 0:
-                return pkg, path, "", ""
-            label, icon = parse_apk(tmp)
-            return pkg, path, label, self.cache.save_icon(pkg, icon)
+            if r.code != 0 or os.path.getsize(tmp) == 0:
+                log_error(f"pull failed {pkg}: {r.text[:200]}")
+                return None
+            label, img = parse_apk(tmp)
+            return pkg, path, label, self.cache.save_icon(pkg, img)
+        except Exception as e:  # noqa: BLE001
+            log_error(f"process {pkg}: {type(e).__name__}: {e}")
+            return None
         finally:
             try:
                 os.remove(tmp)
@@ -656,10 +985,12 @@ class PackageLoader(QThread):
         for p in todo:
             size = sizes.get(p["path"])
             if size and size > self.MAX_SIZE:
-                self.cache.put(p["package"], p["path"], "", "")
+                self.cache.put(p["package"], p["path"], "", "", final=True)
             else:
                 runnable.append(p)
 
+        total, done = len(runnable), 0
+        self.progress.emit(0, total)
         ex = ThreadPoolExecutor(max_workers=4)
         try:
             futs = [ex.submit(self._process, p) for p in runnable]
@@ -668,10 +999,15 @@ class PackageLoader(QThread):
                     for x in futs:
                         x.cancel()
                     break
+                done += 1
+                self.progress.emit(done, total)
                 try:
-                    pkg, path, label, icon = f.result()
+                    res = f.result()
                 except Exception:  # noqa: BLE001
                     continue
+                if not res:
+                    continue
+                pkg, path, label, icon = res
                 self.cache.put(pkg, path, label, icon)
                 self.meta_ready.emit(pkg, label, str(self.cache.icons / icon) if icon else "")
         finally:
